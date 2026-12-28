@@ -20,7 +20,14 @@ Restart open OMP sessions afterwards; a running session keeps the version it sta
 | The agent got stuck at the hard cutoff and could not compact | OMP 19.7 exposed `self_compact` only through `bash` and `eval`, which the cutoff lock blocks | `self_compact` and `view_context` are direct tools; calls through `eval` also pass the lock |
 | At the cutoff, blocked tools told the agent not to call any tool, even with no note saved | One message covered both cases | With no note saved, the message tells the agent to call `self_compact` |
 | Long instructions meant for the agent appeared in the transcript | The notification reused the agent's prompt | One short line at warning and cutoff; the notice phase shows only in the gauge |
-| A role in `compactDisabledRoles` was ignored after `/new`, after an automatic model fallback, or in a subagent | OMP records no role, `fallback`, or `subagent:<Name>` in those cases | The selected role carries over, and a subagent counts as the role it was spawned with |
+| A role in `compactDisabledRoles` was ignored after `/new`, after an automatic model fallback, or in a subagent | OMP records no role, `fallback`, or `subagent:<Name>` in those cases | The selected role carries over; subagents use OMP's own compaction |
+| A session stayed locked after a failed compaction | The tools stayed blocked and nothing retried the summary | It retries at once with a summary made without a model; if that also fails, the note comes back, the tools are released, and OMP compacts |
+| A subagent returned "Compacting; resuming after the handoff." instead of its result, or died with `Interrupted by user`; `omp -p` exited with the task unfinished | The extension has to end the run to compact, and the first stop of a subagent is its final answer | Subagents and one-shot runs use OMP's own compaction, which works inside the run |
+| OMP's own compaction was cancelled again and again | The extension cancelled it every time it started | It waits at most once so the agent can write its note; overflow compaction is never held back |
+
+## Matching OMP settings
+
+The extension should act first, with OMP's own compaction as the backstop. The values and reasons are in the repository's [Recommended OMP settings](https://github.com/demetre19/omp-compaction#recommended-omp-settings).
 
 ## Providers that wrap another CLI
 
