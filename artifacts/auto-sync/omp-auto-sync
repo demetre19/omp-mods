@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Keep OMP models, roles and compaction settings the same on two Macs.
+
+Runs on one machine (the hub) and reaches the other over ssh. Each item is
+compared with the copy from the last sync:
+
+  changed on one side   -> copied to the other
+  changed on both sides -> left alone; a notification asks you to choose
+
+Items: models.yml, self-compact.json, the meta-cli provider, five sections of
+config.yml, and a fast-forward pull of the omp-compaction extension. Nothing
+else in config.yml is read off the machine, so the broker token stays put.
+
+Usage:
+  omp-auto-sync [--dry-run]                 sync once
+  omp-auto-sync --prefer hub|peer [ITEM..]  settle a conflict
+  omp-auto-sync --install                   run it every 15 minutes (launchd)
+  omp-auto-sync --uninstall
+
+The other machine's ssh name comes from ~/.config/omp-auto-sync.json:
+  {"peer": "my-other-mac"}
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+AGENT = HOME / ".omp" / "agent"
+OMP = HOME / ".local" / "bin" / "omp"
+EXTENSION = AGENT / "extensions" / "omp-compaction"
+CONFIG = AGENT / "config.yml"
+BACKUPS = AGENT / "backups-auto-sync"
+KEEP_BACKUPS = 20
+FILES = {
+    "models.yml": AGENT / "models.yml",
+    "self-compact.json": AGENT / "self-compact.json",
+    "meta-cli-subscription.js": AGENT / "extensions" / "meta-cli-subscription.js",
+}
+SECTIONS = ("modelRoles", "enabledModels", "modelProviderOrder", "cycleOrder", "compaction")
+SETTINGS = HOME / ".config" / "omp-auto-sync.json"
+STATE = HOME / ".local" / "state" / "omp-auto-sync" / "state.json"
+LABEL = "dev.demetre.omp-auto-sync"
+PLIST = HOME / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15")
+TOP_LEVEL = re.compile(r"[A-Za-z][A-Za-z0-9_-]*:")
+UNREACHABLE = 255
+
+
+class SyncError(RuntimeError):
+    pass
+
+
+def section_bounds(lines: list[str], key: str) -> tuple[int, int] | None:
+    start = next((i for i, line in enumerate(lines) if line.startswith(f"{key}:")), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if TOP_LEVEL.match(lines[i])), len(lines))
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].startswith("#")):
+        end -= 1
+    return start, end
+
+
+def read_items() -> dict[str, str]:
+    """Every synced item that exists here. A missing item is simply absent."""
+    items = {name: path.read_text() for name, path in FILES.items() if path.exists()}
+    lines = CONFIG.read_text().splitlines(keepends=True)
+    for key in SECTIONS:
+        bounds = section_bounds(lines, key)
+        if bounds:
+            items[key] = "".join(lines[slice(*bounds)])
+    return items
+
+
+def digest(name: str, text: str | None) -> str | None:
+    if text is None:
+        return None
+    if name.endswith(".json"):
+        # OMP's settings menu rewrites this file in its own key order.
+        text = json.dumps(json.loads(text), sort_keys=True)
+    return hashlib.sha256(text.strip().encode()).hexdigest()
+
+
+def replace_file(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    os.chmod(temp, mode)
+    os.replace(temp, path)
+
+
+def check_omp() -> None:
+    for args in (("config", "get", "modelRoles", "--json"), ("models", "--json")):
+        result = subprocess.run([str(OMP), *args], capture_output=True, text=True, timeout=120)
+        try:
+            json.loads(result.stdout)
+        except ValueError:
+            result.returncode = result.returncode or 1
+        # A models.yml OMP cannot parse exits 0 with every custom provider dropped.
+        if result.returncode or "models.yml validation failed" in result.stderr:
+            raise SyncError(f"omp {' '.join(args)} failed: {(result.stderr or result.stdout).strip()[-300:]}")
+
+
+def apply_items(changes: dict[str, dict[str, str | None]]) -> None:
+    """Write items here; put everything back if OMP cannot read the result.
+
+    Each change carries the digest it was based on, so an edit made since the
+    comparison is never overwritten.
+    """
+    current = read_items()
+    for name, change in changes.items():
+        if digest(name, current.get(name)) != change["expect"]:
+            raise SyncError(f"{name} changed while syncing; will retry on the next run")
+
+    texts: dict[Path, str] = {FILES[n]: c["text"] for n, c in changes.items() if n in FILES}
+    sections = {n: c["text"] for n, c in changes.items() if n not in FILES}
+    if sections:
+        lines = CONFIG.read_text().splitlines(keepends=True)
+        for key, text in sections.items():
+            if not text.endswith("\n"):
+                text += "\n"
+            bounds = section_bounds(lines, key)
+            if bounds:
+                lines[slice(*bounds)] = text.splitlines(keepends=True)
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines += text.splitlines(keepends=True)
+        texts[CONFIG] = "".join(lines)
+
+    before = {path: path.read_text() if path.exists() else None for path in texts}
+    backup = BACKUPS / time.strftime("%Y%m%d-%H%M%S")
+    backup.mkdir(parents=True, exist_ok=True)
+    os.chmod(BACKUPS, 0o700)
+    for path, text in before.items():
+        if text is not None:
+            replace_file(backup / path.name, text)
+    for old in sorted(BACKUPS.iterdir())[:-KEEP_BACKUPS]:
+        for file in old.iterdir():
+            file.unlink()
+        old.rmdir()
+
+    try:
+        for path, text in texts.items():
+            replace_file(path, text)
+        check_omp()
+    except Exception:
+        for path, text in before.items():
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                replace_file(path, text)
+        raise
+
+
+def pull_extension() -> str | None:
+    """Fast-forward the extension; local edits or commits are left alone."""
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(EXTENSION), *args], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        if result.returncode:
+            raise SyncError(f"extension git {args[0]}: {result.stderr.strip()[-300:]}")
+        return result.stdout.strip()
+
+    if not (EXTENSION / ".git").exists():
+        return None
+    git("fetch", "--quiet", "origin")
+    ahead, behind = git("rev-list", "--left-right", "--count", "HEAD...@{upstream}").split()
+    if behind == "0":
+        return None
+    if ahead != "0" or git("status", "--porcelain", "--untracked-files=no"):
+        return "omp-compaction has local changes; not updated"
+    git("merge", "--ff-only", "--quiet", "@{upstream}")
+    return f"omp-compaction updated to {git('rev-parse', '--short', 'HEAD')}"
+
+
+def serve(request: dict) -> dict:
+    """One request from the hub, answered on the peer."""
+    if request["op"] == "read":
+        return {"items": read_items()}
+    if request["op"] == "apply":
+        apply_items(request["changes"])
+        return {}
+    return {"note": pull_extension()}
+
+
+def call_peer(peer: str, request: dict) -> dict:
+    # The hub sends its own source, so the two sides can never run different versions.
+    source = Path(__file__).resolve().read_text()
+    payload = json.dumps({"source": source, "request": request})
+    loader = "import json,sys;d=json.load(sys.stdin);g={'__name__':'peer','__file__':''};exec(d['source'],g);g['peer_main'](d['request'])"
+    result = subprocess.run(
+        [*SSH, peer, f'PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH" /usr/bin/python3 -c "{loader}"'],
+        input=payload, capture_output=True, text=True, timeout=300,
+    )
+    if result.returncode == UNREACHABLE:
+        raise ConnectionError(result.stderr.strip()[-200:])
+    try:
+        reply = json.loads(result.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        raise SyncError(f"{peer}: {(result.stderr or result.stdout).strip()[-300:]}") from None
+    if "error" in reply:
+        raise SyncError(f"{peer}: {reply['error']}")
+    return reply
+
+
+def peer_main(request: dict) -> None:
+    try:
+        reply = serve(request)
+    except Exception as error:  # reported to the hub, which decides what to do
+        reply = {"error": str(error)}
+    print(json.dumps(reply))
+
+
+def notify(peer: str, message: str) -> None:
+    script = f'display notification {json.dumps(message, ensure_ascii=False)} with title "OMP sync"'
+    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=20)
+    subprocess.run([*SSH, peer, "osascript -"], input=script, capture_output=True, text=True, timeout=30)
+
+
+def sync(peer: str, *, dry_run: bool, prefer: str | None, only: list[str]) -> int:
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    base: dict[str, str] = state.get("base", {})
+    try:
+        there = call_peer(peer, {"op": "read"})["items"]
+    except ConnectionError:
+        print(f"{peer} is not reachable; will retry on the next run")
+        return 0
+    here = read_items()
+
+    to_peer, to_hub, conflicts = {}, {}, []
+    for name in (*FILES, *SECTIONS):
+        ours, theirs = digest(name, here.get(name)), digest(name, there.get(name))
+        if ours == theirs:
+            if ours and not dry_run:
+                base[name] = ours
+            continue
+        # A missing item never deletes the other side's copy.
+        if theirs is None or (ours is not None and base.get(name) == theirs):
+            to_peer[name] = {"expect": theirs, "text": here[name]}
+        elif ours is None or base.get(name) == ours:
+            to_hub[name] = {"expect": ours, "text": there[name]}
+        elif prefer and (not only or name in only):
+            if prefer == "hub":
+                to_peer[name] = {"expect": theirs, "text": here[name]}
+            else:
+                to_hub[name] = {"expect": ours, "text": there[name]}
+        else:
+            conflicts.append(name)
+
+    prefix = "would copy" if dry_run else "copied"
+    if not dry_run:
+        if to_hub:
+            apply_items(to_hub)
+            base.update({n: digest(n, c["text"]) for n, c in to_hub.items()})
+        if to_peer:
+            call_peer(peer, {"op": "apply", "changes": to_peer})
+            base.update({n: digest(n, c["text"]) for n, c in to_peer.items()})
+    if to_hub:
+        print(f"{prefix} from {peer}: {', '.join(to_hub)}")
+    if to_peer:
+        print(f"{prefix} to {peer}: {', '.join(to_peer)}")
+
+    notes = []
+    if not dry_run:
+        for side, note in (("this Mac", pull_extension()), (peer, call_peer(peer, {"op": "pull"})["note"])):
+            if note:
+                notes.append(f"{side}: {note}")
+                print(notes[-1])
+    if conflicts:
+        print(f"changed on both sides, left alone: {', '.join(conflicts)}")
+        print("settle with: omp-auto-sync --prefer hub|peer [ITEM..]")
+    if not (to_hub or to_peer or conflicts or notes):
+        print("in sync")
+
+    if not dry_run:
+        # Say each problem once, not every 15 minutes.
+        warning = {n: [digest(n, here.get(n)), digest(n, there.get(n))] for n in conflicts}
+        if warning and warning != state.get("warned"):
+            notify(peer, f"Changed on both Macs: {', '.join(conflicts)}. Run omp-auto-sync --prefer hub or peer on the hub.")
+        save_state({"base": base, "warned": warning, "error": None})
+    return 1 if conflicts else 0
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(STATE, json.dumps(state, indent=1))
+
+
+def install() -> None:
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    log = str(STATE.parent / "sync.log")
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL,
+        "ProgramArguments": ["/usr/bin/python3", str(Path(__file__).resolve())],
+        "StartInterval": 900,
+        "RunAtLoad": True,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "EnvironmentVariables": {"PATH": f"{HOME}/.bun/bin:{HOME}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+    }))
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", domain, str(PLIST)], check=True)
+    print(f"runs every 15 minutes; log: {log}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Keep OMP settings the same on two Macs.")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--prefer", choices=("hub", "peer"))
+    parser.add_argument("--install", action="store_true")
+    parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("items", nargs="*", metavar="ITEM")
+    args = parser.parse_args()
+    unknown = [n for n in args.items if n not in FILES and n not in SECTIONS]
+    if unknown:
+        parser.error(f"unknown item {', '.join(unknown)}; known: {', '.join((*FILES, *SECTIONS))}")
+    if args.items and not args.prefer:
+        parser.error("ITEM needs --prefer")
+    if args.uninstall:
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+        PLIST.unlink(missing_ok=True)
+        return 0
+    if not SETTINGS.exists():
+        parser.error(f"{SETTINGS} is missing; write {{\"peer\": \"ssh-name\"}} to it")
+    peer = json.loads(SETTINGS.read_text())["peer"]
+    if args.install:
+        install()
+        return 0
+
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE.parent / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another sync is running")
+            return 0
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), end=" ")
+        try:
+            return sync(peer, dry_run=args.dry_run, prefer=args.prefer, only=args.items)
+        except (SyncError, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"failed: {error}")
+            state = json.loads(STATE.read_text()) if STATE.exists() else {}
+            if not args.dry_run and state.get("error") != str(error):
+                notify(peer, f"Sync failed: {error}"[:200])
+                save_state({**state, "error": str(error)})
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

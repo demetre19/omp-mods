@@ -31,7 +31,9 @@ The extension should act first, with OMP's own compaction as the backstop. The v
 
 ## Providers that wrap another CLI
 
-A provider that runs another agent's CLI and returns only its final text cannot call OMP tools, so its model can never call `self_compact`. Two changes are needed:
+A provider that runs another agent's CLI and returns only its final text cannot call OMP tools, so its model can never call `self_compact`. Four changes are needed; the last two also let it serve as a cheap `compactionModel`:
 
 1. Add it to `compactDisabledModels` in `~/.omp/agent/self-compact.json`, for example `"meta-cli/*"`. Native compaction then handles those sessions.
 2. Set `usage.contextTokens` in the provider's final message to the size of the transcript OMP sent plus the reply. CLI usage totals are summed over every inner model call; without `contextTokens`, OMP reads that sum as context size and compacts far too early.
+3. When OMP sends no tools with a request, it wants text only, such as a summary. Run the CLI without tools, for one step, in an empty folder. Otherwise the CLI agent starts working on the transcript instead of summarising it.
+4. In those replies, rewrite `<files>` inside a sentence (for example as `[files]`), in the streamed text as well. OMP 19.7 deletes everything from the first `<files>` to the last `</files>` before it adds its own file list to the summary.
